@@ -1,303 +1,275 @@
-"""Streamlit dashboard. Run: streamlit run src/app.py"""
-from pathlib import Path
+import datetime as dt
 
-import joblib
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import plotly.express as px
-import shap
+import plotly.graph_objects as go
 import streamlit as st
-from sklearn.inspection import permutation_importance
-from sklearn.metrics import (classification_report, confusion_matrix,
-                             precision_recall_curve, roc_curve)
-from lime.lime_tabular import LimeTabularExplainer
+import streamlit.components.v1 as components
 
-ART = Path(__file__).resolve().parents[1] / "models" / "artifacts.joblib"
-st.set_page_config(page_title="EV Charging Demand", page_icon="⚡", layout="wide")
-if not ART.exists():
-    st.error("Run `python src/train.py` first.")
-    st.stop()
+from utils import (CURRENCY, DAYS, EXPLAIN, HIGH, LBL, NORMAL, UNIT, build_row, business_gain,
+                   load_csv, load_data, load_models, load_summary, local_lime, local_shap)
+
+st.set_page_config(page_title="EV Charging Demand Intelligence", page_icon="⚡", layout="wide")
 
 
-@st.cache_resource
-def load():
-    return joblib.load(ART)
-
-
-art = load()
-if not {"forecast", "quality", "removed", "outliers", "test"} <= art.keys():
-    st.error("The saved model file is out of date. Run `python src/train.py`, then restart the app.")
-    st.stop()
-df, x, models = art["data"], art["x"], art["models"]
-page = st.sidebar.radio("Page", ["Overview", "Data & EDA", "Statistical tests", "Regression",
-                                 "Classification", "Explainability", "Forecast", "New prediction"])
-st.title(f"⚡ {page}")
-
-view, test_ids = df, []
-if page not in ("Statistical tests", "Forecast", "New prediction"):
-    for col in ("Location", "ChargerType", "ChargerCompany"):
-        picked = st.sidebar.multiselect(col, sorted(df[col].unique()))
-        if picked:
-            view = view[view[col].isin(picked)]
-    first, last = df.StartDatetime.min().date(), df.StartDatetime.max().date()
-    dates = st.sidebar.date_input("Date range", (first, last), first, last)
-    if len(dates) == 2:
-        view = view[view.StartDatetime.dt.date.between(*dates)]
-    if view.empty:
-        st.warning("No sessions match these filters.")
+def apply_filters(full):
+    sb = st.sidebar
+    sb.header("Filters")
+    dmin, dmax = full["StartDatetime"].min().date(), full["StartDatetime"].max().date()
+    rng = sb.date_input("Date range", (dmin, dmax), min_value=dmin, max_value=dmax)
+    if not isinstance(rng, (tuple, list)) or len(rng) != 2:
+        st.info("Select both a start and an end date.")
         st.stop()
-    test_ids = [i - art["test_start"] for i in view.index if i >= art["test_start"]]
-else:
-    st.sidebar.caption("This page uses all the data; filters don't apply.")
+    mask = full["StartDatetime"].dt.date.between(rng[0], rng[1])
+    for col, label in [("_loc", "Location"), ("_type", "Charger type"), ("_comp", "Charger company")]:
+        opts = sorted(full[col].unique())
+        mask &= full[col].isin(sb.multiselect(label, opts, default=opts))
+    out = full[mask]
+    if out.empty:
+        st.warning("No sessions match the current filters.")
+        st.stop()
+    return out
 
-if page in ("Overview", "Data & EDA"):
-    for box, label, value in zip(st.columns(4), ["Sessions", "Total demand", "Mean demand", "Users"],
-                                 [f"{len(view):,}", f"{view.Demand.sum():,.0f}",
-                                  f"{view.Demand.mean():.2f}", f"{view.UserID.nunique():,}"]):
-        box.metric(label, value)
-if page == "Overview":
-    st.caption("Totals and revenue exclude outlier sessions. Forecasts include all sessions.")
-    st.subheader("Business value")
-    by_hour = view.groupby("hour").Demand.sum()
-    by_place = view.groupby("Location").Demand.sum()
-    st.write(f"In this selection, the three busiest start hours are "
-             f"{', '.join(f'{h}:00' for h in by_hour.nlargest(3).index)}, and "
-             f"**{by_place.idxmax()}** has the most demand ({by_place.max() / by_place.sum():.0%}).")
-    st.table(pd.DataFrame([
-        ("Demand forecasting", "Plan capacity and staff for busy days", "Fewer lost sessions"),
-        ("Station planning", "Add chargers where demand stays high", "New sales from new capacity"),
-        ("Peak management", "Time-of-use pricing and off-peak offers", "Better use of idle hours, lower peak cost"),
-        ("Utilization analysis", "Move or promote underused chargers", "More sales per charger"),
-        ("Maintenance timing", "Service chargers in quiet periods", "Less downtime when demand is high"),
-    ], columns=["Use", "Action", "How it can raise revenue or margin"]).set_index("Use"))
-    st.subheader("Revenue scenario")
-    st.caption("The data has no price or cost fields, so this is a what-if based on your "
-               "assumptions, not a measured result. Demand is assumed to be in kWh.")
-    left, right = st.columns(2)
-    price = left.number_input("Selling price per kWh (₹)", 1.0, 100.0, 18.0)
-    uplift = right.slider("Extra energy sold through these actions (%)", 0, 20, 5)
-    days = (df.StartDatetime.max() - df.StartDatetime.min()).days + 1
-    yearly = view.Demand.sum() * 365 / days * price
-    a, b = st.columns(2)
-    a.metric("Estimated yearly revenue", f"₹{yearly:,.0f}")
-    b.metric("Extra revenue in this scenario", f"₹{yearly * uplift / 100:,.0f}")
 
-elif page == "Data & EDA":
-    st.write("Cleaning: duplicates and invalid times are removed. Features: hour, day, month, "
-             "weekday, weekend, peak hour and past usage.")
-    st.dataframe(view.head(100), hide_index=True)
-    st.subheader("Data quality (raw file)")
-    st.dataframe(art["quality"])
-    st.subheader("Cleaning rules and rows removed (rules can overlap)")
-    st.dataframe(art["removed"])
-    st.subheader("Outliers and skew")
-    for col in ("Demand", "Duration"):
-        st.plotly_chart(px.box(view, x="ChargerType", y=col, title=f"{col} by charger type"))
-    st.write(f"Demand skew: {view.Demand.skew():.2f}. IQR outliers in Demand and Duration are removed.")
-    st.write("Effect of removing outliers (LightGBM, validation data):")
-    st.dataframe(art["outliers"], hide_index=True)
-    st.subheader("Imbalance")
-    st.write("The High/Normal target is split at the median, so it is nearly balanced. "
-             "Charger type, company and location are uneven, which oversampling the target "
-             "would not fix.")
-    for col in ("ChargerType", "ChargerCompany", "Location"):
-        st.plotly_chart(px.bar(view[col].astype(str).value_counts(), title=f"Sessions by {col}"))
-    test = df.iloc[art["test_start"]:]
-    err = (test.Demand - models["reg"].predict(x.iloc[art["test_start"]:])).abs()
-    for col in ("ChargerType", "Location"):
-        st.write(f"Test error by {col}:")
-        st.dataframe(err.groupby(test[col]).agg(MAE="mean", sessions="count"))
-    st.subheader("Charger utilization")
-    use = view.groupby(["Location", "ChargerID"]).Demand.agg(["count", "sum"]).reset_index()
-    st.dataframe(use.sort_values("count"), hide_index=True)
-    method = st.radio("Correlation", ["pearson", "spearman"], horizontal=True)
-    nums = view[["Demand", "hour", "dayofweek", "month", "UserID_mean", "ChargerID_mean", "Location_mean"]]
-    st.plotly_chart(px.imshow(nums.corr(method=method), text_auto=".2f"))
-    st.subheader("Variance inflation factor (training data)")
-    st.dataframe(art["vif"])
-    for col in ("Location", "ChargerType", "ChargerCompany", "hour", "dayofweek"):
-        g = view.groupby(col).Demand.agg(["mean", "sum", "count"]).reset_index()
-        if col.startswith("Charger"):
-            g[col] = g[col].astype(str)
-        st.plotly_chart(px.bar(g, x=col, y="mean", hover_data=["sum", "count"],
-                               title=f"Mean demand by {col}"))
-    st.plotly_chart(px.line(view.set_index("StartDatetime").Demand.resample("W").sum(),
-                            title="Weekly total demand"))
+def kpis(f):
+    c = st.columns(6)
+    c[0].metric("Charging sessions", f"{len(f):,}")
+    c[1].metric(f"Total demand ({UNIT})", f"{f['Demand'].sum():,.0f}")
+    c[2].metric("Avg demand / session", f"{f['Demand'].mean():.2f}")
+    c[3].metric("High-demand share", f"{(f['DemandType'] == 1).mean():.1%}")
+    c[4].metric("Active chargers", f"{f['ChargerID'].nunique():,}")
+    c[5].metric("Unique users", f"{f['UserID'].nunique():,}")
 
-elif page == "Statistical tests":
-    st.write("H0: no difference between groups (t-test, ANOVA) or no association "
-             f"(chi-square, High = Demand ≥ {art['threshold']:.2f}). Significance level 0.05.")
-    st.caption("With about 72,000 rows, tiny differences can be significant, so read the "
-               "effect size. Sessions repeat by user, so p-values are optimistic.")
-    names = {"ChargerType": "charger type", "ChargerCompany": "charger company",
-             "weekend": "weekend vs weekday", "Location": "location",
-             "daypart": "time of day", "dayofweek": "day of week", "month": "month"}
-    purpose = {
-        "Two-sample (Welch t)": "whether mean demand differs between the two groups of {}",
-        "Mann-Whitney U": "whether demand tends to be higher in one group of {} (no normality assumed)",
-        "One-way ANOVA": "whether mean demand differs across the categories of {}",
-        "Kruskal-Wallis": "whether the demand distribution differs across {} (no normality assumed)",
-        "Chi-square": "whether being a high-demand session is associated with {}"}
-    table = art["stats"].copy()
-    table.insert(2, "what_we_test", [purpose[t].format(names[f]).capitalize()
-                                     for t, f in zip(table.test, table.factor)])
-    table["reject_H0"] = table.p_value < 0.05
-    st.dataframe(table, hide_index=True,
-                 column_config={"p_value": st.column_config.NumberColumn(format="%.2e")})
-    one = table.iloc[st.selectbox(
-        "Explain one test", range(len(table)),
-        format_func=lambda i: f"{table.test[i]}: {names[table.factor[i]]}")]
-    st.info(f"**What we test:** {one.what_we_test}.\n\n"
-            f"**H0:** no difference or association. **H1:** there is one.\n\n"
-            f"**Result:** p = {one.p_value:.2g}, so we "
-            f"{'reject' if one.reject_H0 else 'fail to reject'} H0. "
-            f"{one.effect} = {one.effect_size:.3f} shows how strong it is.")
-    factor = st.selectbox("Inspect a factor", table.factor.unique())
-    st.plotly_chart(px.box(df, x=factor, y="Demand"))
 
-elif page in ("Regression", "Classification"):
-    task, metric = ("reg", "RMSE") if page == "Regression" else ("cls", "ROC_AUC")
-    res = art["results"][task]
-    st.dataframe(res, hide_index=True)
-    st.plotly_chart(px.bar(res, x="model", y=metric, color="split", barmode="group",
-                           title=f"Training vs validation {metric}"))
-    st.caption("Models are tuned and chosen on validation data. Training scores show overfitting.")
-    st.subheader(f"Final test result: {art['chosen'][task]}")
-    st.dataframe(pd.DataFrame([art["test"][task]]), hide_index=True)
-    imp = pd.Series(models[task].feature_importances_, index=x.columns).nlargest(10)
-    st.plotly_chart(px.bar(imp[::-1], orientation="h",
-                           title=f"Feature importance ({art['chosen'][task]})"))
-    if task == "cls":
-        st.subheader("Class imbalance (logistic regression, validation)")
-        st.write("Training class shares:", art["class_share"])
-        st.dataframe(art["balance"])
-    model, xt = models[task], x.iloc[art["test_start"]:]
-    y = df.Demand.iloc[art["test_start"]:]
+def page_overview(f, summary):
+    st.title("⚡ EV Charging Demand Intelligence")
+    st.caption("From raw charging sessions to demand forecasts, high-demand alerts and explainable decisions.")
+    kpis(f)
+    st.subheader("How this app creates business value")
+    st.markdown(
+        "- **Predict demand** per location, charger type and time slot, so energy can be bought and staffed ahead of time.\n"
+        "- **Flag high-demand sessions** early, so peak load can be managed through pricing, queueing or load shifting.\n"
+        "- **Find under-used sites** and over-loaded sites, so new chargers go where they earn the most.\n"
+        "- **Explain every prediction** with SHAP and LIME, so operations teams can trust and act on the model.")
+
+    st.subheader("Estimated annual gain (scenario calculator)")
+    st.caption("Edit the assumptions to match your business. Results are scenario estimates, not measured profit.")
+    with st.expander("Assumptions", expanded=True):
+        c = st.columns(3)
+        a = {"price": c[0].number_input(f"Selling price ({CURRENCY}/{UNIT})", 0.0, 500.0, 20.0, 0.5),
+             "cost": c[0].number_input(f"Energy cost ({CURRENCY}/{UNIT})", 0.0, 500.0, 12.0, 0.5),
+             "peak_cost": c[1].number_input(f"Peak-hour energy cost ({CURRENCY}/{UNIT})", 0.0, 500.0, 14.0, 0.5),
+             "off_cost": c[1].number_input(f"Off-peak energy cost ({CURRENCY}/{UNIT})", 0.0, 500.0, 8.0, 0.5),
+             "shift": c[2].slider("Peak energy shifted to off-peak (%)", 0, 50, 10),
+             "uplift": c[2].slider("Demand uplift at under-used sites (%)", 0, 50, 10),
+             "penalty": c[0].number_input(f"Cost of each {UNIT} of forecast error ({CURRENCY})", 0.0, 100.0, 3.0, 0.5)}
+    g = business_gain(f, summary, a)
+    m = st.columns(4)
+    m[0].metric("Peak-load shifting", f"{CURRENCY}{g['g1']:,.0f}")
+    m[1].metric("Better site utilisation", f"{CURRENCY}{g['g2']:,.0f}")
+    m[2].metric("Lower forecast-error cost", f"{CURRENCY}{g['g3']:,.0f}")
+    m[3].metric("Total / year", f"{CURRENCY}{g['total']:,.0f}")
+    st.plotly_chart(px.bar(x=["Peak-load shifting", "Site utilisation", "Forecast accuracy"],
+                           y=[g["g1"], g["g2"], g["g3"]], labels={"x": "", "y": f"{CURRENCY} / year"},
+                           title="Estimated gain by lever"))
+    st.subheader("What the data and models show")
+    i = st.columns(3)
+    i[0].info(f"**Peak hours:** {', '.join(f'{h}:00' for h in g['peak_hours'])} carry {g['peak_share']:.0%} of demand.")
+    i[1].info(f"**Top location:** {g['top_loc']} holds {g['top_share']:.0%} of demand; "
+              f"{g['n_low']} location(s) sit below the median demand per charger.")
+    if summary:
+        i[2].info(f"**Model quality:** test MAE {summary['test_mae']:.2f} vs {summary['baseline_test_mae']:.2f} "
+                  f"for a median baseline; classifier F1 {summary['test_f1']:.2f}.")
+
+
+def page_location(f):
+    st.header("Charging demand by location and charger type")
+    kpis(f)
+    c1, c2 = st.columns(2)
+    by_loc = f.groupby("_loc").agg(total=("Demand", "sum"), avg=("Demand", "mean"), sessions=("Demand", "size")).reset_index()
+    c1.plotly_chart(px.bar(by_loc.sort_values("total"), x="total", y="_loc", orientation="h",
+                           labels={**LBL, "total": f"Total demand ({UNIT})"}, title="Total demand by location"))
+    by_type = f.groupby("_type")["Demand"].mean().reset_index()
+    c2.plotly_chart(px.bar(by_type, x="_type", y="Demand", labels={**LBL, "Demand": f"Avg demand ({UNIT})"},
+                           title="Average demand by charger type"))
+    c3, c4 = st.columns(2)
+    by_comp = f.groupby("_comp")["Demand"].sum().reset_index()
+    c3.plotly_chart(px.bar(by_comp, x="_comp", y="Demand", labels={**LBL, "Demand": f"Total demand ({UNIT})"},
+                           title="Demand by company"))
+    heat = f.pivot_table(index="_loc", columns="_type", values="Demand", aggfunc="mean")
+    c4.plotly_chart(px.imshow(heat, text_auto=".1f", aspect="auto",
+                              labels={"x": "Charger type", "y": "Location", "color": "Avg demand"},
+                              title="Avg demand: location × charger type"))
+    share = f.groupby("_loc")["DemandType"].mean().reset_index()
+    st.plotly_chart(px.bar(share.sort_values("DemandType"), x="DemandType", y="_loc", orientation="h",
+                           labels={**LBL, "DemandType": "High-demand share"}, title="High-demand share by location"))
+    st.plotly_chart(px.box(f, x="_loc", y="Demand", labels={**LBL, "Demand": f"Demand ({UNIT})"},
+                           title="Demand distribution and outliers by location"))
+    st.dataframe(by_loc.sort_values("total", ascending=False), hide_index=True)
+
+
+def page_time(f):
+    st.header("Time-based demand trends")
+    c = st.columns(2)
+    gran = c[0].radio("Granularity", ["Daily", "Weekly", "Monthly"], horizontal=True)
+    metric = c[1].radio("Metric", ["Total demand", "Sessions", "Avg demand"], horizontal=True)
+    rule = {"Daily": "D", "Weekly": "W", "Monthly": "MS"}[gran]
+    ts = f.set_index("StartDatetime")["Demand"].resample(rule).agg(["sum", "count", "mean"])
+    col = {"Total demand": "sum", "Sessions": "count", "Avg demand": "mean"}[metric]
+    st.plotly_chart(px.line(ts.reset_index(), x="StartDatetime", y=col, labels={"StartDatetime": "", col: metric},
+                            title=f"{gran} {metric.lower()}"))
+    c1, c2 = st.columns(2)
+    hr = f.groupby("Hour")["Demand"].sum().reset_index()
+    c1.plotly_chart(px.bar(hr, x="Hour", y="Demand", labels={"Demand": f"Total demand ({UNIT})"}, title="Demand by hour"))
+    wd = f.groupby("Weekday")["Demand"].mean().reindex(DAYS).reset_index()
+    c2.plotly_chart(px.bar(wd, x="Weekday", y="Demand", labels={"Demand": f"Avg demand ({UNIT})"}, title="Avg demand by weekday"))
+    heat = f.pivot_table(index="Weekday", columns="Hour", values="Demand", aggfunc="mean").reindex(DAYS)
+    st.plotly_chart(px.imshow(heat, aspect="auto", labels={"color": "Avg demand"}, title="Weekday × hour heatmap"))
+
+    st.subheader("7-day demand outlook (weekday-average baseline)")
+    daily = f.set_index("StartDatetime")["Demand"].resample("D").sum()
+    recent = daily[daily.index > daily.index.max() - pd.Timedelta(weeks=8)]
+    prof = recent.groupby(recent.index.day_name()).mean()
+    idx = pd.date_range(daily.index.max() + pd.Timedelta(days=1), periods=7)
+    fut = pd.Series([prof.get(d.day_name(), np.nan) for d in idx], index=idx)
+    fig = go.Figure()
+    fig.add_scatter(x=recent.index, y=recent.values, name="Last 8 weeks (actual)")
+    fig.add_scatter(x=fut.index, y=fut.values, name="Outlook", line=dict(dash="dash"))
+    fig.update_layout(yaxis_title=f"Daily demand ({UNIT})")
+    st.plotly_chart(fig)
+    st.caption("Baseline from the last 8 weeks of filtered data. Use the prediction pages for model-based estimates.")
+
+
+def input_form(full, key):
+    with st.form(key):
+        c = st.columns(3)
+        loc = c[0].selectbox("Location", sorted(full["Location"].unique()))
+        ctype = c[1].selectbox("Charger type", sorted(full["ChargerType"].unique()))
+        comp = c[2].selectbox("Charger company", sorted(full["ChargerCompany"].unique()))
+        d = c[0].date_input("Date", dt.date.today())
+        t = c[1].time_input("Start time", dt.time(18, 0))
+        hol = c[2].checkbox("Public holiday")
+        ok = st.form_submit_button("Predict", type="primary")
+    return ok, loc, ctype, comp, pd.Timestamp(dt.datetime.combine(d, t)), hol
+
+
+def explain_block(pipe, X, task, full):
+    c = st.columns(2)
+    if c[0].button("Explain with SHAP", key=f"shap_{task}"):
+        try:
+            s = local_shap(pipe, X).iloc[::-1]
+            st.plotly_chart(px.bar(x=s.values, y=s.index, orientation="h", color=(s.values > 0).astype(str),
+                                   labels={"x": "SHAP value (impact on prediction)", "y": ""},
+                                   title="Top features driving this prediction"))
+        except Exception as e:
+            st.warning(f"SHAP is not available for this model type: {e}")
+    if c[1].button("Explain with LIME", key=f"lime_{task}"):
+        try:
+            st.dataframe(local_lime(pipe, X, task, full), hide_index=True)
+        except Exception as e:
+            st.warning(f"LIME could not run: {e}")
+
+
+def batch_block(pipe, task):
+    with st.expander("Batch scoring (upload CSV)"):
+        feats = list(pipe.feature_names_in_)
+        up = st.file_uploader("CSV containing the model's input columns", type="csv", key=f"up_{task}")
+        if up:
+            b = pd.read_csv(up)
+            miss = [c for c in feats if c not in b.columns]
+            if miss:
+                st.error(f"Missing columns: {miss}")
+            else:
+                b["prediction"] = pipe.predict(b[feats])
+                st.dataframe(b.head(200))
+                st.download_button("Download predictions", b.to_csv(index=False), "predictions.csv")
+
+
+def page_predict(full, models, task, summary):
+    pipe = models[0] if task == "reg" else models[1]
+    st.header("Predicted charging demand (regression)" if task == "reg"
+              else "High-demand session prediction (classification)")
+    st.caption("Calendar features come from the date and time you pick; lag, rolling and historical features come "
+               "from the latest recorded session for that location, charger type and company.")
+    ok, *args = input_form(full, f"form_{task}")
+    if ok:
+        st.session_state[f"X_{task}"] = (build_row(full, list(pipe.feature_names_in_), *args), args[0])
+    if f"X_{task}" not in st.session_state:
+        st.info("Choose the session details and press Predict.")
+        return
+    X, loc = st.session_state[f"X_{task}"]
     if task == "reg":
-        pred = model.predict(xt)
-        st.plotly_chart(px.scatter(x=y, y=pred, opacity=0.2, title="Actual vs predicted (test)",
-                                   labels={"x": "Actual", "y": "Predicted"}))
-        st.plotly_chart(px.scatter(x=pred, y=y - pred, opacity=0.2, title="Residuals",
-                                   labels={"x": "Predicted", "y": "Residual"}))
-        st.plotly_chart(px.histogram(x=y - pred, title="Error distribution"))
+        pred = max(float(pipe.predict(X)[0]), 0.0)
+        hist = full.loc[full["Location"] == loc, "Demand"].mean()
+        c = st.columns(3)
+        c[0].metric(f"Predicted demand ({UNIT})", f"{pred:.2f}")
+        c[1].metric("Location historical average", f"{hist:.2f}", f"{pred - hist:+.2f} vs avg")
+        if summary:
+            c[2].metric("Typical error (test MAE)", f"± {summary['test_mae']:.2f}")
     else:
-        true = (y >= art["threshold"]).astype(int)
-        prob = model.predict_proba(xt)[:, 1]
-        label = (prob >= 0.5).astype(int)
-        st.plotly_chart(px.imshow(confusion_matrix(true, label), text_auto=True, title="Confusion matrix",
-                                  x=["Normal", "High"], y=["Normal", "High"],
-                                  labels={"x": "Predicted", "y": "Actual"}))
-        st.code(classification_report(true, label, target_names=["Normal", "High"]))
-        fpr, tpr, _ = roc_curve(true, prob)
-        st.plotly_chart(px.line(x=fpr, y=tpr, title="ROC curve",
-                                labels={"x": "False positive rate", "y": "True positive rate"}))
-        prec, rec, _ = precision_recall_curve(true, prob)
-        st.plotly_chart(px.line(x=rec, y=prec, title="Precision-recall curve",
-                                labels={"x": "Recall", "y": "Precision"}))
-    st.subheader("Predict a test-period session")
-    if not test_ids:
-        st.info("No test-period sessions match these filters. Widen the date range.")
+        thr = st.slider("Decision threshold for 'High Demand'", 0.1, 0.9, 0.5, 0.05)
+        if hasattr(pipe, "predict_proba"):
+            p = float(pipe.predict_proba(X)[0, 1])
+            c = st.columns(2)
+            c[0].metric("Predicted class", HIGH if p >= thr else NORMAL)
+            c[1].metric("Probability of high demand", f"{p:.1%}")
+            st.progress(min(max(p, 0.0), 1.0))
+        else:
+            st.metric("Predicted class", HIGH if int(pipe.predict(X)[0]) == 1 else NORMAL)
+    explain_block(pipe, X, task, full)
+    batch_block(pipe, task)
+
+
+def page_explain():
+    st.header("Feature importance and explainability")
+    c = st.columns(2)
+    for col, name, title in [(c[0], "importance_reg.csv", "Regression: top features"),
+                             (c[1], "importance_cls.csv", "Classification: top features")]:
+        imp = load_csv(name)
+        if imp is not None and len(imp):
+            col.plotly_chart(px.bar(imp.head(15).sort_values("importance"), x="importance", y="feature",
+                                    orientation="h", title=title))
+    st.subheader("SHAP summary plots")
+    c = st.columns(2)
+    for col, fn, cap in [(c[0], "shap_regression.png", "Regression"), (c[1], "shap_classification.png", "Classification")]:
+        if (EXPLAIN / fn).exists():
+            col.image(str(EXPLAIN / fn), caption=cap)
+    st.subheader("LIME explanation of a sample test session")
+    t1, t2 = st.tabs(["Regression", "Classification"])
+    for tab, fn in [(t1, "lime_regression.html"), (t2, "lime_classification.html")]:
+        if (EXPLAIN / fn).exists():
+            with tab:
+                components.html((EXPLAIN / fn).read_text(encoding="utf-8"), height=520, scrolling=True)
+    st.info("For a live SHAP or LIME explanation of your own inputs, use the two prediction pages.")
+
+
+def main():
+    try:
+        full, summary = load_data(), load_summary()
+    except FileNotFoundError:
+        st.error("dataset/cleaned/ChargingRecordsFutureEngineered.csv not found.")
         st.stop()
-    idx = st.selectbox("Test session number (filtered)", test_ids)
-    i = art["test_start"] + idx
-    st.write(df.iloc[i][["StartDatetime", "Location", "ChargerType", "ChargerCompany"]].astype(str))
-    if task == "reg":
-        a, b = st.columns(2)
-        a.metric("Predicted demand", f"{models[task].predict(x.iloc[[i]])[0]:.2f}")
-        b.metric("Actual demand", f"{df.Demand.iloc[i]:.2f}")
+    pages = ["Overview & Business Value", "Demand by Location & Charger", "Time-Based Trends",
+             "Predict Demand (Regression)", "High-Demand Prediction (Classification)", "Feature Importance & Explainability"]
+    page = st.sidebar.radio("Navigate", pages)
+    if page in pages[:3]:
+        f = apply_filters(full)
+        if page == pages[0]:
+            page_overview(f, summary)
+        elif page == pages[1]:
+            page_location(f)
+        else:
+            page_time(f)
+    elif page in pages[3:5]:
+        try:
+            models = load_models()
+        except FileNotFoundError as e:
+            st.error(str(e))
+            st.stop()
+        page_predict(full, models, "reg" if page == pages[3] else "cls", summary)
     else:
-        a, b = st.columns(2)
-        a.metric("Probability of high demand", f"{models[task].predict_proba(x.iloc[[i]])[0, 1]:.0%}")
-        b.metric("Actual class", "High" if df.Demand.iloc[i] >= art["threshold"] else "Normal")
+        page_explain()
 
-elif page == "Explainability":
-    st.write("SHAP and LIME show which features push a prediction up or down.")
-    if not test_ids:
-        st.info("No test-period sessions match these filters. Widen the date range.")
-        st.stop()
-    idx = st.selectbox("Test session number (filtered)", test_ids)
-    row = x.iloc[[art["test_start"] + idx]]
-    choice = st.radio("Explain", ["Demand", "High-demand class"], horizontal=True)
-    task = "reg" if choice == "Demand" else "cls"
-    model = models[task]
-    explainer = shap.TreeExplainer(model)
-    def shap_for(data):
-        v = np.asarray(explainer.shap_values(data))
-        return v[..., 1] if v.ndim == 3 else v  # forests return one set per class
 
-    values = shap_for(row)[0]
-    top = pd.Series(values, index=x.columns).sort_values(key=abs).tail(10)
-    st.plotly_chart(px.bar(top, orientation="h", title="SHAP: this session"))
-    sample = x.iloc[art["test_start"]:].sample(500, random_state=42)
-    overall = pd.DataFrame(shap_for(sample), columns=x.columns).abs().mean()
-    st.plotly_chart(px.bar(overall.nlargest(10)[::-1], orientation="h", title="SHAP: overall"))
-    lime = LimeTabularExplainer(
-        x.iloc[:art["train_end"]].to_numpy(float), feature_names=list(x.columns),
-        mode="regression" if task == "reg" else "classification", random_state=42)
-
-    def predict(a):
-        frame = pd.DataFrame(a, columns=x.columns)
-        return model.predict(frame) if task == "reg" else model.predict_proba(frame)
-
-    exp = lime.explain_instance(row.to_numpy(float)[0], predict, num_features=10)
-    st.subheader("SHAP summary and waterfall")
-    shap.summary_plot(shap_for(sample), sample, show=False, max_display=10)
-    st.pyplot(plt.gcf())
-    plt.close("all")
-    one = explainer(row)
-    shap.plots.waterfall(one[0, :, 1] if one.values.ndim == 3 else one[0], show=False)
-    st.pyplot(plt.gcf())
-    plt.close("all")
-    st.subheader("Permutation importance (2,000 test sessions)")
-    ids = x.iloc[art["test_start"]:].sample(2000, random_state=1).index
-    target = df.Demand[ids] if task == "reg" else df.Demand[ids] >= art["threshold"]
-    perm = permutation_importance(model, x.loc[ids], target, n_repeats=3, random_state=42)
-    st.bar_chart(pd.Series(perm.importances_mean, index=x.columns).nlargest(10))
-    st.subheader("LIME")
-    st.dataframe(pd.DataFrame(exp.as_list(), columns=["condition", "weight"]), hide_index=True)
-
-elif page == "Forecast":
-    name = st.selectbox("Segment", list(art["forecast"]))
-    days = st.radio("Horizon (days)", [7, 14, 30], horizontal=True)
-    f = art["forecast"][name]
-    future = f["future"].iloc[:days]
-    chart = future.join(f["history"].iloc[-120:].rename("Actual"), how="outer")
-    st.plotly_chart(px.line(chart, title="Daily total demand (Low/High: 10-90% backtest errors)"))
-    st.write(f"Model: {f['best']}. Peak day: {future.Forecast.idxmax():%d %b %Y}. "
-             f"Days with no sessions, counted as zero: {f['missing']}.")
-    st.write("Models are chosen on two validation windows; the test window is the last 30 days.")
-    st.dataframe(f["scores"][f["scores"].horizon == days], hide_index=True)
-
-else:
-    st.write("Demand for a session that hasn't started, using only earlier sessions.")
-    location = st.selectbox("Location", sorted(df.Location.unique()))
-    company = st.selectbox("Charger company", sorted(df.ChargerCompany.unique()))
-    ctype = st.selectbox("Charger type", sorted(df.ChargerType.unique()))
-    charger = st.number_input("Charger ID (0 if unknown)", 0)
-    user = st.number_input("User ID (-1 if new)", -1)
-    default = df.StartDatetime.max()
-    when = pd.Timestamp.combine(st.date_input("Date", default.date()),
-                                st.time_input("Start time", default.time()))
-    row = dict.fromkeys(x.columns, 0.0)
-    done = df[df.EndDatetime < when]
-    mean = df.Demand.iloc[:art["train_end"]].mean()
-    keys = {"UserID": user, "ChargerID": charger, "Location": location, "ChargerCompany": company}
-    for key, value in keys.items():
-        past = done[done[key] == value].sort_values("EndDatetime")
-        row[f"{key}_count"] = len(past)
-        row[f"{key}_mean"] = past.Demand.mean() if len(past) else mean
-        if key == "ChargerID":
-            row["ChargerID_prev"] = past.Demand.iloc[-1] if len(past) else mean
-            row["gap_hours"] = ((when - past.EndDatetime.iloc[-1]).total_seconds() / 3600
-                                if len(past) else -1)
-    row.update(ChargerCompany=company, ChargerType=ctype, hour=when.hour, dayofweek=when.day_of_week,
-               day=when.day, month=when.month, quarter=when.quarter,
-               weekend=int(when.day_of_week >= 5), month_start=int(when.is_month_start),
-               month_end=int(when.is_month_end),
-               peak_hour=int(7 <= when.hour <= 10 or 17 <= when.hour <= 22))
-    row["Location_" + location.replace(" ", "_")] = 1
-    frame = pd.DataFrame([row])[list(x.columns)]
-    a, b = st.columns(2)
-    a.metric("Predicted demand", f"{models['reg'].predict(frame)[0]:.2f}")
-    b.metric("Probability of high demand", f"{models['cls'].predict_proba(frame)[0, 1]:.0%}")
+main()
