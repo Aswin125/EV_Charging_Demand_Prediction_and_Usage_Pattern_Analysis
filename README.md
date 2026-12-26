@@ -38,3 +38,22 @@ Demand = `energy_kwh` if present, otherwise `duration_min`.
 - Time split: 70% train, 10% validation, 20% test.
 - High demand: Demand >= median of the training data.
 - SVM trains on the latest 8,000 training rows for speed.
+
+
+# Add-on: modeling, explainability, forecast and dashboard
+
+Copy `src/features_extra.py`, `src/train_models.py` and `src/app.py` into your project's `src/` folder
+(src/app.py is currently empty). Install `requirements_additions.txt`.
+
+Run from the project root:
+    python src/train_models.py            # trains everything, writes models/ and outputs/
+    streamlit run src/app.py
+
+Needs dataset/cleaned/ChargingRecordsFutureEngineered.csv and dataset/cleaned/ChargingRecordsCleaned.csv
+(the second one is only used to bring UserID back for user-history features).
+Options: --fast (quick test), --no-tune, --skip-explain.
+
+Fix in your feature notebook: the last cell saves `data` to BOTH files, so ChargingRecordsForecastData.csv
+is a copy of the session data, not the daily forecast table. Change the last line to
+    update_dataset(forecast_data, forecast_path)
+(train_models.py builds its own daily series, so it does not depend on that file.)

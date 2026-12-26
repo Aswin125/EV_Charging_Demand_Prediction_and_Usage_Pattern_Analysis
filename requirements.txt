@@ -10,9 +10,4 @@ python-dotenv
 streamlit
 plotly
 notebook
-xgboost
-lightgbm
-shap
-lime
-imbalanced-learn
-joblib
+statsmodel
